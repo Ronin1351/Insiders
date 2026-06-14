@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Excel Ticker Consolidation Tool</title>
+    <title>Dynamic Excel Consolidation Tool</title>
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <style>
         body {
@@ -102,8 +102,8 @@
 <body>
 
 <div class="container">
-    <h1>Excel Ticker Consolidation Tool</h1>
-    <p>Upload your native Excel file (<strong>.xlsx</strong> or <strong>.xls</strong>). This tool groups identical tickers, sums total shares, calculates total values, counts unique buyers, and computes your weighted average cost.</p>
+    <h1>Dynamic Excel Consolidation Tool</h1>
+    <p>Upload any transaction data sheet (<strong>.xlsx</strong>, <strong>.xls</strong>, or <strong>.csv</strong>). The parsing engine will dynamically inspect your headers and data layout to track tickers, values, quantities, and unique buyers.</p>
     
     <div class="upload-zone" onclick="document.getElementById('excelFileInput').click()">
         <p id="uploadText">Drag & drop your Excel file here, or <strong>click to browse</strong></p>
@@ -152,8 +152,7 @@
                 const firstSheetName = workbook.SheetNames[0];
                 const worksheet = workbook.Sheets[firstSheetName];
                 
-                // header: 1 converts spreadsheet rows to pure arrays of cells rather than object keys
-                // This eliminates problems where column headers act unpredictably
+                // Read sheet as an array of rows to bypass object mapping traps
                 const rawRows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: "" });
                 
                 processExcelRows(rawRows);
@@ -166,83 +165,105 @@
     }
 
     function processExcelRows(rawRows) {
-        if (rawRows.length < 2) {
+        // Drop rows that are completely empty
+        const filteredRows = rawRows.filter(row => row.some(cell => String(cell).trim() !== ""));
+
+        if (filteredRows.length < 2) {
             showStatus("The selected file looks empty or lacks data rows.", "error");
             return;
         }
 
-        // Separate the header row from your transaction data rows
-        const headers = rawRows[0].map(h => String(h).toLowerCase().trim());
-        const dataRows = rawRows.slice(1);
+        const headers = filteredRows[0].map(h => String(h).toLowerCase().trim());
+        const dataRows = filteredRows.slice(1);
 
-        let tickerIndex = -1;
-        let sharesIndex = -1;
-        let valueIndex = -1;
-        let buyerIndex = -1;
+        // Synonyms matching matrix based on your requested fallback dictionary
+        const mappings = {
+            ticker: ['ticker', 'sym', 'symbol', 'asset', 'stock', 'cusip'],
+            owner:  ['owner', 'insider', 'name', 'buyer', 'user', 'investor', 'person', 'trader', 'executive'],
+            price:  ['price', 'cost', 'rate', 'avg price', 'execution price'],
+            qty:    ['qty', 'quantity', 'share', 'shares', 'amount', 'volume', 'units'],
+            value:  ['value', 'value ($)', 'total value', 'cost', 'total cost', 'amount ($)', 'net amount', 'total']
+        };
 
-        // Step 1: Scan headers using text keywords
+        // Score tracker to pick the single best structural columns
+        let bestIndices = { ticker: -1, owner: -1, price: -1, qty: -1, value: -1 };
+        let highScores =  { ticker:  0, owner:  0, price:  0, qty:  0, value:  0 };
+
         headers.forEach((header, index) => {
-            if (header === 'ticker') tickerIndex = index;
-            if (header.includes('share') && !header.includes('total')) sharesIndex = index;
-            if (header.includes('value') || header.includes('amount')) valueIndex = index;
-            if (header.includes('name') || header.includes('buyer') || header.includes('user') || header.includes('investor') || header.includes('owner') || header.includes('officer') || header.includes('director') || header.includes('chair')) {
-                buyerIndex = index;
-            }
+            Object.keys(mappings).forEach(key => {
+                let score = 0;
+                
+                // Exact match gives the column maximum priority
+                if (mappings[key].includes(header)) {
+                    score = 100;
+                } else {
+                    // Check if a keyword is part of the header name
+                    mappings[key].forEach(term => {
+                        if (header.includes(term)) score += 20;
+                    });
+                }
+
+                if (score > highScores[key]) {
+                    highScores[key] = score;
+                    bestIndices[key] = index;
+                }
+            });
         });
 
-        // Step 2: Smart fallback strategy if standard headers fail
-        // We look at the data contents of a sample row to see where the details sit
+        // Smart Inspection Fallback: If header matches fail, look directly at the data rows
         if (dataRows.length > 0) {
-            const sampleRow = dataRows[0];
+            const sample = dataRows[0];
             
-            if (tickerIndex === -1) {
-                tickerIndex = sampleRow.findIndex(cell => /^[A-Z]{1,5}$/.test(String(cell).trim()));
+            // 1. Guess Ticker: Short alphabetical strings (1 to 5 letters)
+            if (bestIndices.ticker === -1) {
+                bestIndices.ticker = sample.findIndex(cell => /^[A-Z]{1,5}$/i.test(String(cell).trim()));
             }
-            if (buyerIndex === -1) {
-                // Look for cells containing typical alphabet letter patterns representing names/roles
-                buyerIndex = sampleRow.findIndex((cell, index) => {
-                    const str = String(cell).trim();
-                    return index !== tickerIndex && /[a-zA-Z]{4,}/.test(str) && isNaN(str);
+            
+            // 2. Guess Value / Price: Strings starting with money signs or containing commas
+            if (bestIndices.value === -1) {
+                bestIndices.value = sample.findIndex(cell => /[\$,]/.test(String(cell)));
+            }
+
+            // 3. Guess Owner/Insider Name: Multi-word text fields that aren't numbers or tickers
+            if (bestIndices.owner === -1) {
+                bestIndices.owner = sample.findIndex((cell, idx) => {
+                    let s = String(cell).trim();
+                    return idx !== bestIndices.ticker && /[a-zA-Z]{3,}/.test(s) && isNaN(Number(s));
                 });
             }
         }
 
-        // Validate essential metrics exist
-        if (tickerIndex === -1 || sharesIndex === -1 || valueIndex === -1) {
-            showStatus("Required columns missing. Ensure columns containing Tickers, Shares, and Values are structured in the sheet.", "error");
+        // Validate basic calculations requirements
+        if (bestIndices.ticker === -1 || bestIndices.qty === -1 || bestIndices.value === -1) {
+            showStatus("Parsing Error: Could not reliably find columns for Ticker, Qty/Shares, and Value. Please verify column headers.", "error");
             return;
-        }
-
-        if (buyerIndex === -1) {
-            showStatus("Could not target Buyer/Insider column. Unique Buyers metric will fallback to 1 per transaction row.", "warning");
         }
 
         const tickerMap = {};
 
         dataRows.forEach(row => {
-            let ticker = row[tickerIndex] ? String(row[tickerIndex]).trim() : "";
+            let ticker = row[bestIndices.ticker] ? String(row[bestIndices.ticker]).trim().toUpperCase() : "";
             if (!ticker) return;
 
-            let rawShares = String(row[sharesIndex] || "0").replace(/[\$,]/g, '');
-            let rawValue = String(row[valueIndex] || "0").replace(/[\$,]/g, '');
+            // Strip out currency, sign changes (+/-), commas, or extra symbols
+            let cleanShares = String(row[bestIndices.qty] || "0").replace(/[\$,\+\s]/g, '');
+            let cleanValue = String(row[bestIndices.value] || "0").replace(/[\$,\+\s]/g, '');
             
-            // Extract buyer value or fallback to a unique transaction token if parsing fails
-            let buyerName = (buyerIndex !== -1 && row[buyerIndex]) ? String(row[buyerIndex]).trim() : "";
+            let shares = parseFloat(cleanShares) || 0;
+            let value = parseFloat(cleanValue) || 0;
 
-            let shares = parseFloat(rawShares) || 0;
-            let value = parseFloat(rawValue) || 0;
+            // Handle name processing or gracefully track it if empty
+            let buyerName = bestIndices.owner !== -1 && row[bestIndices.owner] ? String(row[bestIndices.owner]).trim() : "Individual Transaction";
 
             if (!tickerMap[ticker]) {
                 tickerMap[ticker] = { totalShares: 0, totalValue: 0, buyersSet: new Set() };
             }
             tickerMap[ticker].totalShares += shares;
             tickerMap[ticker].totalValue += value;
-            
-            if (buyerName) {
-                tickerMap[ticker].buyersSet.add(buyerName);
-            }
+            tickerMap[ticker].buyersSet.add(buyerName);
         });
 
+        // Format and arrange mapped matrix data
         consolidatedData = Object.keys(tickerMap).map(ticker => {
             let s = tickerMap[ticker].totalShares;
             let v = tickerMap[ticker].totalValue;
@@ -253,7 +274,7 @@
                 Ticker: ticker,
                 "Total Shares": s,
                 "Total Value ($)": Math.round(v * 100) / 100,
-                "Unique Buyers": uniqueBuyersCount === 0 ? 1 : uniqueBuyersCount, 
+                "Unique Buyers": uniqueBuyersCount === 0 ? 1 : uniqueBuyersCount,
                 "Weighted Avg Cost ($)": Math.round(avg * 100) / 100
             };
         }).sort((a, b) => a.Ticker.localeCompare(b.Ticker));
