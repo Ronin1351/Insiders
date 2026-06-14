@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Excel Ticker Consolidation Tool</title>
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #f4f6f9;
+            color: #333;
+            margin: 0;
+            padding: 40px 20px;
+            display: flex;
+            justify-content: center;
+        }
+        .container {
+            max-width: 850px;
+            width: 100%;
+            background: #fff;
+            padding: 30px;
+            border-radius: 12px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.05);
+        }
+        h1 {
+            color: #1a365d;
+            margin-top: 0;
+            font-size: 24px;
+        }
+        p {
+            color: #4a5568;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+        .upload-zone {
+            border: 2px dashed #cbd5e0;
+            padding: 30px;
+            border-radius: 8px;
+            text-align: center;
+            background: #f7fafc;
+            cursor: pointer;
+            margin: 20px 0;
+            transition: border-color 0.2s;
+        }
+        .upload-zone:hover {
+            border-color: #4299e1;
+        }
+        .upload-zone input {
+            display: none;
+        }
+        .btn {
+            background-color: #3182ce;
+            color: white;
+            border: none;
+            padding: 12px 24px;
+            border-radius: 6px;
+            font-size: 15px;
+            font-weight: 600;
+            cursor: pointer;
+            display: inline-block;
+            margin-top: 10px;
+        }
+        .btn:hover {
+            background-color: #2b6cb0;
+        }
+        .btn:disabled {
+            background-color: #cbd5e0;
+            cursor: not-allowed;
+        }
+        #status {
+            margin-top: 15px;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        .success { color: #38a169; }
+        .error { color: #e53e3e; }
+        .warning { color: #dd6b20; }
+        
+        .preview-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 25px;
+            font-size: 13px;
+        }
+        .preview-table th {
+            background-color: #edf2f7;
+            color: #2d3748;
+            text-align: left;
+            padding: 10px;
+            border-bottom: 2px solid #cbd5e0;
+        }
+        .preview-table td {
+            padding: 10px;
+            border-bottom: 1px solid #e2e8f0;
+        }
+        .preview-table tr:hover {
+            background-color: #f7fafc;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>Excel Ticker Consolidation Tool</h1>
+    <p>Upload your native Excel file (<strong>.xlsx</strong> or <strong>.xls</strong>). This tool groups identical tickers, sums total shares, calculates total values, counts unique buyers, and computes your weighted average cost.</p>
+    
+    <div class="upload-zone" onclick="document.getElementById('excelFileInput').click()">
+        <p id="uploadText">Drag & drop your Excel file here, or <strong>click to browse</strong></p>
+        <input type="file" id="excelFileInput" accept=".xlsx, .xls, .csv">
+    </div>
+    
+    <div id="status"></div>
+    
+    <button id="downloadBtn" class="btn" disabled>Export Consolidated Excel File</button>
+    
+    <div id="previewContainer" style="display:none;">
+        <h3 style="margin-top: 30px; color: #2d3748;">Preview (Top 5 Tickers)</h3>
+        <table class="preview-table" id="previewTable">
+            <thead>
+                <tr>
+                    <th>Ticker</th>
+                    <th>Total Shares</th>
+                    <th>Total Value ($)</th>
+                    <th>Unique Buyers</th>
+                    <th>Weighted Avg Cost ($)</th>
+                </tr>
+            </thead>
+            <tbody id="previewBody"></tbody>
+        </table>
+    </div>
+</div>
+
+<script>
+    let consolidatedData = [];
+
+    document.getElementById('excelFileInput').addEventListener('change', handleFileSelect, false);
+
+    function handleFileSelect(event) {
+        const file = event.target.files[0];
+        if (!file) return;
+
+        document.getElementById('uploadText').innerText = `Selected: ${file.name}`;
+        showStatus("Reading Excel workbook rows...", "success");
+        
+        const reader = new FileReader();
+        reader.onload = function(e) {
+            try {
+                const data = new Uint8Array(e.target.result);
+                const workbook = XLSX.read(data, { type: 'array' });
+                
+                const firstSheetName = workbook.SheetNames[0];
+                const worksheet = workbook.Sheets[firstSheetName];
+                
+                // header: 1 converts spreadsheet rows to pure arrays of cells rather than object keys
+                // This eliminates problems where column headers act unpredictably
+                const rawRows = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: "" });
+                
+                processExcelRows(rawRows);
+            } catch (err) {
+                showStatus("Error reading the Excel structure. Make sure it isn't password protected.", "error");
+                console.error(err);
+            }
+        };
+        reader.readAsArrayBuffer(file);
+    }
+
+    function processExcelRows(rawRows) {
+        if (rawRows.length < 2) {
+            showStatus("The selected file looks empty or lacks data rows.", "error");
+            return;
+        }
+
+        // Separate the header row from your transaction data rows
+        const headers = rawRows[0].map(h => String(h).toLowerCase().trim());
+        const dataRows = rawRows.slice(1);
+
+        let tickerIndex = -1;
+        let sharesIndex = -1;
+        let valueIndex = -1;
+        let buyerIndex = -1;
+
+        // Step 1: Scan headers using text keywords
+        headers.forEach((header, index) => {
+            if (header === 'ticker') tickerIndex = index;
+            if (header.includes('share') && !header.includes('total')) sharesIndex = index;
+            if (header.includes('value') || header.includes('amount')) valueIndex = index;
+            if (header.includes('name') || header.includes('buyer') || header.includes('user') || header.includes('investor') || header.includes('owner') || header.includes('officer') || header.includes('director') || header.includes('chair')) {
+                buyerIndex = index;
+            }
+        });
+
+        // Step 2: Smart fallback strategy if standard headers fail
+        // We look at the data contents of a sample row to see where the details sit
+        if (dataRows.length > 0) {
+            const sampleRow = dataRows[0];
+            
+            if (tickerIndex === -1) {
+                tickerIndex = sampleRow.findIndex(cell => /^[A-Z]{1,5}$/.test(String(cell).trim()));
+            }
+            if (buyerIndex === -1) {
+                // Look for cells containing typical alphabet letter patterns representing names/roles
+                buyerIndex = sampleRow.findIndex((cell, index) => {
+                    const str = String(cell).trim();
+                    return index !== tickerIndex && /[a-zA-Z]{4,}/.test(str) && isNaN(str);
+                });
+            }
+        }
+
+        // Validate essential metrics exist
+        if (tickerIndex === -1 || sharesIndex === -1 || valueIndex === -1) {
+            showStatus("Required columns missing. Ensure columns containing Tickers, Shares, and Values are structured in the sheet.", "error");
+            return;
+        }
+
+        if (buyerIndex === -1) {
+            showStatus("Could not target Buyer/Insider column. Unique Buyers metric will fallback to 1 per transaction row.", "warning");
+        }
+
+        const tickerMap = {};
+
+        dataRows.forEach(row => {
+            let ticker = row[tickerIndex] ? String(row[tickerIndex]).trim() : "";
+            if (!ticker) return;
+
+            let rawShares = String(row[sharesIndex] || "0").replace(/[\$,]/g, '');
+            let rawValue = String(row[valueIndex] || "0").replace(/[\$,]/g, '');
+            
+            // Extract buyer value or fallback to a unique transaction token if parsing fails
+            let buyerName = (buyerIndex !== -1 && row[buyerIndex]) ? String(row[buyerIndex]).trim() : "";
+
+            let shares = parseFloat(rawShares) || 0;
+            let value = parseFloat(rawValue) || 0;
+
+            if (!tickerMap[ticker]) {
+                tickerMap[ticker] = { totalShares: 0, totalValue: 0, buyersSet: new Set() };
+            }
+            tickerMap[ticker].totalShares += shares;
+            tickerMap[ticker].totalValue += value;
+            
+            if (buyerName) {
+                tickerMap[ticker].buyersSet.add(buyerName);
+            }
+        });
+
+        consolidatedData = Object.keys(tickerMap).map(ticker => {
+            let s = tickerMap[ticker].totalShares;
+            let v = tickerMap[ticker].totalValue;
+            let uniqueBuyersCount = tickerMap[ticker].buyersSet.size;
+            let avg = s > 0 ? (v / s) : 0;
+            
+            return {
+                Ticker: ticker,
+                "Total Shares": s,
+                "Total Value ($)": Math.round(v * 100) / 100,
+                "Unique Buyers": uniqueBuyersCount === 0 ? 1 : uniqueBuyersCount, 
+                "Weighted Avg Cost ($)": Math.round(avg * 100) / 100
+            };
+        }).sort((a, b) => a.Ticker.localeCompare(b.Ticker));
+
+        showStatus(`Success! Found and consolidated ${consolidatedData.length} unique tickers.`, "success");
+        document.getElementById('downloadBtn').disabled = false;
+        
+        displayPreview();
+    }
+
+    function showStatus(msg, className) {
+        const statusEl = document.getElementById('status');
+        statusEl.innerText = msg;
+        statusEl.className = className;
+    }
+
+    function displayPreview() {
+        const tbody = document.getElementById('previewBody');
+        tbody.innerHTML = '';
+        
+        const previewItems = consolidatedData.slice(0, 5);
+        previewItems.forEach(item => {
+            let tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${item.Ticker}</strong></td>
+                <td>${item["Total Shares"].toLocaleString()}</td>
+                <td>$${item["Total Value ($)"].toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
+                <td><strong>${item["Unique Buyers"]}</strong></td>
+                <td>$${item["Weighted Avg Cost ($)"].toFixed(2)}</td>
+            `;
+            tbody.appendChild(tr);
+        });
+        document.getElementById('previewContainer').style.display = 'block';
+    }
+
+    document.getElementById('downloadBtn').addEventListener('click', () => {
+        if (consolidatedData.length === 0) return;
+
+        const newWorksheet = XLSX.utils.json_to_sheet(consolidatedData);
+        const newWorkbook = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(newWorkbook, newWorksheet, "Consolidated Summary");
+
+        XLSX.writeFile(newWorkbook, "consolidated_tickers_report.xlsx");
+    });
+</script>
+
+</body>
+</html>
